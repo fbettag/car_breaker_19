@@ -1,0 +1,12 @@
+*.fap
+*.elf
+*.o
+*.a
+*.d
+*.gcda
+*.gcno
+*.gcov
+*.dSYM/
+.DS_Store
+tests/build/
+tests/coverage/

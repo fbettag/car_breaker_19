@@ -2,6 +2,7 @@
 
 #include <furi.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define CAR_BREAKER_AUDIT_MAX_FRAMES 10
@@ -14,12 +15,20 @@
 #define CAR_BREAKER_AUDIT_STATIC_SETTLE_S 30
 // Pause between consecutive replays inside a RollBack burst (ms).
 #define CAR_BREAKER_AUDIT_BURST_GAP_MS 400
+// Clean trailing low gap appended to retained TX/export frames when needed (us).
+#define CAR_BREAKER_AUDIT_TRAILING_GAP_US 4000
+
+/** Raw pulse captured by the Sub-GHz worker. */
+typedef struct {
+    uint32_t duration;
+    uint8_t level;
+} CarBreakerPulse;
 
 /** Guided audit tests, each mirroring a published attack mechanism. */
 typedef enum {
     CarBreakerAuditTestStaticCode = 0, // CVE-2022-27254 class: replay a used code
-    CarBreakerAuditTestRollBack,       // arXiv:2210.11923: replay burst resyncs counter
-    CarBreakerAuditTestRollingPwn,     // CVE-2021-46145 class: replay unused consecutive codes
+    CarBreakerAuditTestRollBack, // arXiv:2210.11923: replay burst resyncs counter
+    CarBreakerAuditTestRollingPwn, // CVE-2021-46145 class: replay unused consecutive codes
     CarBreakerAuditTestCount
 } CarBreakerAuditTest;
 
@@ -47,12 +56,15 @@ typedef struct {
     // Capture phase targets (per test methodology)
     uint16_t target_frames;
     uint16_t min_frames;
+    bool active;
+    uint16_t captured_count;
 
     // Replay plan: indices into the retention ring, bounded
     uint8_t replay_order[CAR_BREAKER_AUDIT_MAX_REPLAYS];
     uint8_t replay_count;
     uint8_t replay_done;
     bool last_tx_ok;
+    bool tx_blocked;
 
     // Results
     CarBreakerAuditVerdict verdict;
@@ -74,19 +86,25 @@ typedef struct {
 CarBreakerAuditState* car_breaker_audit_alloc(void);
 void car_breaker_audit_free(CarBreakerAuditState* audit);
 
+/** Clear the retained frame ring (used for session reset and tests). */
+void car_breaker_audit_reset_ring(void);
+
 /** Begin a test: reset state, set targets, open the log. */
 void car_breaker_audit_begin(CarBreakerAuditState* audit, CarBreakerAuditTest test);
 
-/** Retain a raw frame (called under the app lock from the RX finalize path). */
+/** Mark whether incoming retained frames count toward the active guided audit. */
+void car_breaker_audit_set_active(CarBreakerAuditState* audit, bool active);
+
+/** Retain a raw frame directly from captured pulses (caller holds app lock). */
 void car_breaker_audit_retain(
     CarBreakerAuditState* audit,
-    const uint32_t* signed_durations,
+    const CarBreakerPulse* pulses,
     uint16_t count,
     uint32_t timestamp_ms,
     uint32_t hash,
     uint8_t preset_index);
 
-/** Frames retained since the audit began. */
+/** Frames retained during the active guided audit capture phase. */
 uint16_t car_breaker_audit_capture_count(const CarBreakerAuditState* audit);
 
 /** Total frames currently in the retention ring. */
@@ -95,11 +113,12 @@ uint16_t car_breaker_audit_retained_total(const CarBreakerAuditState* audit);
 /** Retained frame by capture order (0 = oldest), or NULL if out of range. */
 const CarBreakerAuditFrame* car_breaker_audit_retained_frame(uint16_t index_from_oldest);
 
-/** Build the bounded replay plan for the running test. */
+/** Build the bounded replay plan from frames captured during this audit. */
 void car_breaker_audit_build_plan(CarBreakerAuditState* audit);
 
 /** Frame to replay at plan position idx, or NULL when idx is out of range. */
-const CarBreakerAuditFrame* car_breaker_audit_plan_frame(const CarBreakerAuditState* audit, uint8_t idx);
+const CarBreakerAuditFrame*
+    car_breaker_audit_plan_frame(const CarBreakerAuditState* audit, uint8_t idx);
 
 /** Append a line to the audit log (caller holds the app lock). */
 void car_breaker_audit_log(CarBreakerAuditState* audit, const char* fmt, ...);

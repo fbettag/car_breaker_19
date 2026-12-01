@@ -1,11 +1,13 @@
 #include "car_breaker_audit.h"
 
 #include <storage/storage.h>
-#include <toolbox/stream/stream.h>
 #include <flipper_format.h>
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define TAG "CarBreakerAudit"
 
@@ -26,7 +28,6 @@
 static CarBreakerAuditFrame retained[CAR_BREAKER_AUDIT_MAX_FRAMES];
 static uint8_t retained_next = 0;
 static uint16_t retained_total = 0;
-static uint16_t retained_at_begin = 0;
 
 CarBreakerAuditState* car_breaker_audit_alloc(void) {
     CarBreakerAuditState* audit = malloc(sizeof(CarBreakerAuditState));
@@ -42,17 +43,25 @@ void car_breaker_audit_free(CarBreakerAuditState* audit) {
     free(audit);
 }
 
+void car_breaker_audit_reset_ring(void) {
+    memset(retained, 0, sizeof(retained));
+    retained_next = 0;
+    retained_total = 0;
+}
+
 void car_breaker_audit_begin(CarBreakerAuditState* audit, CarBreakerAuditTest test) {
     furi_assert(audit);
     audit->test = test;
     audit->verdict = CarBreakerAuditVerdictPending;
+    audit->active = false;
+    audit->captured_count = 0;
     audit->replay_count = 0;
     audit->replay_done = 0;
     audit->last_tx_ok = false;
+    audit->tx_blocked = false;
     audit->first_capture_ms = 0;
     audit->last_capture_ms = 0;
     audit->log_exported = false;
-    retained_at_begin = retained_total;
 
     switch(test) {
     case CarBreakerAuditTestStaticCode:
@@ -73,34 +82,54 @@ void car_breaker_audit_begin(CarBreakerAuditState* audit, CarBreakerAuditTest te
     furi_string_reset(audit->log);
 }
 
+void car_breaker_audit_set_active(CarBreakerAuditState* audit, bool active) {
+    if(!audit) return;
+    audit->active = active;
+}
+
 void car_breaker_audit_retain(
     CarBreakerAuditState* audit,
-    const uint32_t* signed_durations,
+    const CarBreakerPulse* pulses,
     uint16_t count,
     uint32_t timestamp_ms,
     uint32_t hash,
     uint8_t preset_index) {
-    UNUSED(audit);
-    if(count == 0 || count > CAR_BREAKER_AUDIT_MAX_PULSES || !signed_durations) {
+    if(count == 0 || !pulses) {
         return;
     }
 
+    uint16_t copy_count =
+        (count <= CAR_BREAKER_AUDIT_MAX_PULSES) ? count : CAR_BREAKER_AUDIT_MAX_PULSES;
+
     CarBreakerAuditFrame* slot = &retained[retained_next];
-    for(uint16_t i = 0; i < count; i++) {
-        slot->durations[i] = (int32_t)signed_durations[i];
+    for(uint16_t i = 0; i < copy_count; i++) {
+        uint32_t dur = pulses[i].duration;
+        if(dur == 0) dur = 1;
+        if(dur > (uint32_t)INT32_MAX) dur = (uint32_t)INT32_MAX;
+        slot->durations[i] = pulses[i].level ? (int32_t)dur : -(int32_t)dur;
     }
-    slot->count = count;
+    // Ensure replayed/exported frames always end on a low gap without
+    // polluting the passive analysis pulse buffer with long silence.
+    if(copy_count < CAR_BREAKER_AUDIT_MAX_PULSES && slot->durations[copy_count - 1] > 0) {
+        slot->durations[copy_count++] = -CAR_BREAKER_AUDIT_TRAILING_GAP_US;
+    }
+
+    slot->count = copy_count;
     slot->timestamp_ms = timestamp_ms;
     slot->hash = hash;
     slot->preset_index = preset_index;
     slot->valid = true;
 
-    retained_next = (retained_next + 1) % CAR_BREAKER_AUDIT_MAX_FRAMES;
+    retained_next = (uint8_t)((retained_next + 1) % CAR_BREAKER_AUDIT_MAX_FRAMES);
     if(retained_total < CAR_BREAKER_AUDIT_MAX_FRAMES) {
         retained_total++;
     }
 
-    if(audit && audit->verdict == CarBreakerAuditVerdictPending && audit->target_frames > 0) {
+    if(audit && audit->active && audit->verdict == CarBreakerAuditVerdictPending &&
+       audit->target_frames > 0) {
+        if(audit->captured_count < UINT16_MAX) {
+            audit->captured_count++;
+        }
         if(audit->first_capture_ms == 0) {
             audit->first_capture_ms = timestamp_ms;
         }
@@ -110,7 +139,7 @@ void car_breaker_audit_retain(
 
 uint16_t car_breaker_audit_capture_count(const CarBreakerAuditState* audit) {
     if(!audit) return 0;
-    return retained_total - retained_at_begin;
+    return audit->captured_count;
 }
 
 uint16_t car_breaker_audit_retained_total(const CarBreakerAuditState* audit) {
@@ -134,27 +163,34 @@ void car_breaker_audit_build_plan(CarBreakerAuditState* audit) {
     audit->replay_count = 0;
     audit->replay_done = 0;
 
-    uint16_t total = retained_total;
-    if(total == 0) return;
+    // Only plan replays from frames captured during this audit, bounded by the
+    // ring capacity so stale pre-audit frames are never replayed.
+    uint16_t available = audit->captured_count;
+    if(available > retained_total) {
+        available = retained_total;
+    }
+    if(available > CAR_BREAKER_AUDIT_MAX_FRAMES) {
+        available = CAR_BREAKER_AUDIT_MAX_FRAMES;
+    }
+    if(available == 0) return;
 
-    // Frame i in capture order: ring position depends on how many wrapped.
-    // order[k] is the ring index of the k-th oldest retained frame.
+    // order[k] is the ring index of the k-th oldest frame from this audit.
     uint8_t order[CAR_BREAKER_AUDIT_MAX_FRAMES];
-    for(uint16_t k = 0; k < total; k++) {
-        order[k] = (uint8_t)((retained_next + CAR_BREAKER_AUDIT_MAX_FRAMES - total + k) %
+    for(uint16_t k = 0; k < available; k++) {
+        order[k] = (uint8_t)((retained_next + CAR_BREAKER_AUDIT_MAX_FRAMES - available + k) %
                              CAR_BREAKER_AUDIT_MAX_FRAMES);
     }
 
     switch(audit->test) {
     case CarBreakerAuditTestStaticCode:
         // One replay of the captured (used) code after the settling delay.
-        audit->replay_order[0] = order[total - 1];
+        audit->replay_order[0] = order[available - 1];
         audit->replay_count = 1;
         break;
     case CarBreakerAuditTestRollBack:
         // Consecutive replay of the oldest captured codes triggers the
         // counter resync described in arXiv:2210.11923.
-        for(uint8_t i = 0; i < 3 && i < total && i < CAR_BREAKER_AUDIT_MAX_REPLAYS; i++) {
+        for(uint8_t i = 0; i < 3 && i < available && i < CAR_BREAKER_AUDIT_MAX_REPLAYS; i++) {
             audit->replay_order[i] = order[i];
             audit->replay_count++;
         }
@@ -163,7 +199,7 @@ void car_breaker_audit_build_plan(CarBreakerAuditState* audit) {
     default:
         // Unused consecutive codes, oldest first; the user observes after
         // each single replay and stops at the first reaction.
-        for(uint8_t i = 0; i < CAR_BREAKER_AUDIT_MAX_REPLAYS && i < total; i++) {
+        for(uint8_t i = 0; i < CAR_BREAKER_AUDIT_MAX_REPLAYS && i < available; i++) {
             audit->replay_order[i] = order[i];
             audit->replay_count++;
         }
@@ -198,17 +234,26 @@ bool car_breaker_audit_export_log(CarBreakerAuditState* audit, uint32_t epoch) {
     storage_common_mkdir(storage, CAR_BREAKER_AUDIT_DIR);
 
     char path[96];
-    snprintf(path, sizeof(path), "%s/%s%lu.txt", CAR_BREAKER_AUDIT_DIR, CAR_BREAKER_AUDIT_LOG_PREFIX, epoch);
+    snprintf(
+        path,
+        sizeof(path),
+        "%s/%s%lu.txt",
+        CAR_BREAKER_AUDIT_DIR,
+        CAR_BREAKER_AUDIT_LOG_PREFIX,
+        (unsigned long)epoch);
 
     File* file = storage_file_alloc(storage);
+    bool opened = false;
     bool ok = false;
     do {
         if(!storage_file_open(file, path, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
             FURI_LOG_E(TAG, "Cannot open %s", path);
             break;
         }
+        opened = true;
         const char* text = furi_string_get_cstr(audit->log);
-        if(storage_file_write(file, text, strlen(text)) != strlen(text)) {
+        size_t len = strlen(text);
+        if(storage_file_write(file, text, len) != len) {
             FURI_LOG_E(TAG, "Short write to %s", path);
             break;
         }
@@ -216,6 +261,9 @@ bool car_breaker_audit_export_log(CarBreakerAuditState* audit, uint32_t epoch) {
         audit->log_exported = true;
     } while(false);
 
+    if(opened) {
+        storage_file_close(file);
+    }
     storage_file_free(file);
     furi_record_close(RECORD_STORAGE);
     return ok;
@@ -227,7 +275,9 @@ bool car_breaker_audit_export_sub(
     const uint8_t* regs,
     size_t regs_size,
     const char* path) {
-    if(!frame || !frame->valid || !path) return false;
+    if(!frame || !frame->valid || frame->count == 0 || !regs || regs_size == 0 || !path) {
+        return false;
+    }
 
     Storage* storage = furi_record_open(RECORD_STORAGE);
     storage_common_mkdir(storage, CAR_BREAKER_AUDIT_DIR);
@@ -236,26 +286,25 @@ bool car_breaker_audit_export_sub(
     bool ok = false;
     do {
         if(!flipper_format_file_open_always(ff, path)) break;
-        if(!flipper_format_write_header_cstr(ff, "Flipper SubGhz Key File", 1)) break;
+        if(!flipper_format_write_header_cstr(ff, "Flipper SubGhz RAW File", 1)) break;
         if(!flipper_format_write_uint32(ff, "Frequency", &frequency, 1)) break;
         if(!flipper_format_write_string_cstr(ff, "Preset", "FuriHalSubGhzPresetCustom")) break;
         if(!flipper_format_write_string_cstr(ff, "Custom_preset_module", "CC1101")) break;
         if(!flipper_format_write_hex(ff, "Custom_preset_data", regs, regs_size)) break;
+        if(!flipper_format_write_string_cstr(ff, "Protocol", "RAW")) break;
 
-        FuriString* line = furi_string_alloc();
+        bool raw_ok = true;
         for(uint16_t start = 0; start < frame->count; start += SUB_RAW_VALUES_PER_LINE) {
-            uint16_t end = start + SUB_RAW_VALUES_PER_LINE;
-            if(end > frame->count) end = frame->count;
-            furi_string_reset(line);
-            for(uint16_t i = start; i < end; i++) {
-                furi_string_cat_printf(line, "%s%ld", (i == start) ? "" : ", ", frame->durations[i]);
+            uint16_t chunk = frame->count - start;
+            if(chunk > SUB_RAW_VALUES_PER_LINE) {
+                chunk = SUB_RAW_VALUES_PER_LINE;
             }
-            if(!flipper_format_write_string(ff, "RAW_Data", line)) {
-                furi_string_free(line);
+            if(!flipper_format_write_int32(ff, "RAW_Data", &frame->durations[start], chunk)) {
+                raw_ok = false;
                 break;
             }
         }
-        furi_string_free(line);
+        if(!raw_ok) break;
         ok = true;
     } while(false);
 
@@ -321,14 +370,28 @@ const char* car_breaker_audit_verdict_name(CarBreakerAuditVerdict verdict) {
 }
 
 static const CarBreakerKnownIssue known_issues[] = {
-    {"Honda/Acura 2012-22", "Rolling-Pwn", "Fob accepts rolling codes from a previous counter cycle after resync; ~10 consecutive captures enable unlock replay."},
-    {"Honda (2020+, some)", "Static codes", "CVE-2022-27254 class: fixed unlock codes that remain replayable indefinitely."},
-    {"Kia (various)", "RollBack", "Replaying previously used codes consecutively resyncs the counter to the past; no jamming needed."},
+    {"Honda/Acura 2012-22",
+     "Rolling-Pwn",
+     "Fob accepts rolling codes from a previous counter cycle after resync; ~10 consecutive captures enable unlock replay."},
+    {"Honda (2020+, some)",
+     "Static codes",
+     "CVE-2022-27254 class: fixed unlock codes that remain replayable indefinitely."},
+    {"Kia (various)",
+     "RollBack",
+     "Replaying previously used codes consecutively resyncs the counter to the past; no jamming needed."},
     {"Mazda (various)", "RollBack", "Same replay-triggered counter rollback mechanism as Kia."},
-    {"VW group (<=2016)", "Hitag2 crypto", "Key recovery from 4-8 sniffed signals in about a minute (correlation attack)."},
-    {"Mini R56/R60 CAS3", "Hitag2", "Same cipher family as VW-group; this app's entropy and keystream diagnostics apply."},
-    {"Tesla S/3/X", "PKES/NFC relay", "Relay attacks against passive entry and phone-as-key, not RF rolling-code replay."},
-    {"Many brands", "Telematics APIs", "Web/API unlock flaws (Honda Connected App, SiriusXM connected-vehicle API); not RF-related."},
+    {"VW group (<=2016)",
+     "Hitag2 crypto",
+     "Key recovery from 4-8 sniffed signals in about a minute (correlation attack)."},
+    {"Mini R56/R60 CAS3",
+     "Hitag2",
+     "Same cipher family as VW-group; this app's entropy and keystream diagnostics apply."},
+    {"Tesla S/3/X",
+     "PKES/NFC relay",
+     "Relay attacks against passive entry and phone-as-key, not RF rolling-code replay."},
+    {"Many brands",
+     "Telematics APIs",
+     "Web/API unlock flaws (Honda Connected App, SiriusXM connected-vehicle API); not RF-related."},
 };
 
 const CarBreakerKnownIssue* car_breaker_audit_known_issue(uint8_t index) {
